@@ -1,0 +1,11 @@
+# Docker volumes
+volumes/
+data/
+
+# Local env files (real secrets)
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
