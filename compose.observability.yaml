@@ -1,0 +1,93 @@
+###############################################################################
+#
+# Optional local observability stack.
+# Run with:
+#   docker compose -f compose.yaml -f compose.observability.yaml up -d
+#
+# Stack:
+#   - OpenTelemetry Collector  (OTLP receiver, fan-out to Tempo/Prom/Loki)
+#   - Prometheus               (metrics)
+#   - Grafana                  (visualization)
+#   - Tempo                    (traces)
+#   - Loki                     (logs)
+#
+# This mirrors what runs in the cluster (managed by zylos-platform-bootstrap),
+# letting you exercise OpenTelemetry locally with the same shape as prod.
+#
+###############################################################################
+
+name: zylos-local
+
+volumes:
+  prometheus-data:
+  grafana-data:
+  tempo-data:
+  loki-data:
+
+services:
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.0
+    container_name: zylos-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./observability/otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+      - "8888:8888"   # Collector's own Prometheus metrics
+    networks: [zylos]
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    container_name: zylos-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+      - "--web.enable-remote-write-receiver"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks: [zylos]
+
+  tempo:
+    image: grafana/tempo:2.7.0
+    container_name: zylos-tempo
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    networks: [zylos]
+
+  loki:
+    image: grafana/loki:3.3.2
+    container_name: zylos-loki
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - ./observability/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    networks: [zylos]
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: zylos-grafana
+    restart: unless-stopped
+    depends_on: [prometheus, tempo, loki]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    networks: [zylos]

@@ -1,0 +1,116 @@
+###############################################################################
+#
+# Optional admin/tooling UIs.
+# Run with:  docker compose -f compose.yaml -f compose.tools.yaml up -d
+#
+# Why separate? These are convenience containers, not infrastructure. They
+# add ~600 MB of memory; load only when you need them.
+#
+###############################################################################
+
+name: zylos-local
+
+services:
+
+  # =========================================================================
+  # Kafbat UI — modern Kafka management console.
+  # We use Kafbat (the active fork) over the abandoned Provectus image.
+  # =========================================================================
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    container_name: zylos-kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+    ports:
+      - "8090:8080"
+    environment:
+      DYNAMIC_CONFIG_ENABLED: "true"
+      KAFKA_CLUSTERS_0_NAME: "zylos-local"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka:29092"
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: "http://schema-registry:8081"
+    networks: [zylos]
+
+  # =========================================================================
+  # pgAdmin — Postgres web UI.
+  # =========================================================================
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: zylos-pgadmin
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGADMIN_DEFAULT_EMAIL: "admin@zylos.app"
+      PGADMIN_DEFAULT_PASSWORD: "admin"
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    ports:
+      - "5050:80"
+    networks: [zylos]
+
+  # =========================================================================
+  # Mongo Express — MongoDB web UI.
+  # =========================================================================
+  mongo-express:
+    image: mongo-express:latest
+    container_name: zylos-mongo-express
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      ME_CONFIG_MONGODB_URL: "mongodb://${MONGO_USER:-zylos}:${MONGO_PASSWORD:-zylos_dev_pw}@mongo:27017/"
+      ME_CONFIG_BASICAUTH: "false"
+    ports:
+      - "8082:8081"
+    networks: [zylos]
+
+  # =========================================================================
+  # Redis Commander — Redis web UI.
+  # =========================================================================
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: zylos-redis-commander
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOSTS: "local:redis:6379:0:${REDIS_PASSWORD:-zylos_dev_pw}"
+    ports:
+      - "8083:8081"
+    networks: [zylos]
+
+  # =========================================================================
+  # MailHog — fake SMTP server + UI for catching emails.
+  # =========================================================================
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: zylos-mailhog
+    restart: unless-stopped
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks: [zylos]
+
+  # =========================================================================
+  # OpenSearch Dashboards — analog to Kibana for OpenSearch.
+  # =========================================================================
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:2.18.0
+    container_name: zylos-opensearch-dashboards
+    restart: unless-stopped
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    environment:
+      OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    ports:
+      - "5601:5601"
+    networks: [zylos]
