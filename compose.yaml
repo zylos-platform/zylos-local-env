@@ -1,0 +1,317 @@
+###############################################################################
+#
+# Zylos Local Development Environment — core infrastructure.
+#
+# This compose file brings up the stateful infrastructure every Zylos service
+# needs to run locally:
+#
+#   - PostgreSQL 17        (relational OLTP)
+#   - MongoDB 8            (document store for Catalog)
+#   - Redis 7.4            (cache, idempotency store)
+#   - Kafka 8 (KRaft mode) (event backbone)
+#   - Schema Registry      (Avro contracts)
+#   - OpenSearch 2.18      (search)
+#   - Keycloak 26          (identity provider)
+#
+# OPTIONAL stacks live in companion files:
+#   - compose.tools.yaml         — admin UIs (Kafka UI, pgAdmin, Mongo Express,
+#                                  Redis Commander, MailHog)
+#   - compose.observability.yaml — Prometheus, Grafana, Tempo, Loki, OTel
+#                                  Collector
+#
+# Run with:
+#   docker compose up -d
+#   docker compose -f compose.yaml -f compose.tools.yaml up -d
+#   docker compose -f compose.yaml -f compose.observability.yaml up -d
+#   docker compose -f compose.yaml -f compose.tools.yaml -f compose.observability.yaml up -d
+#
+# Or use the Makefile shortcuts: `make up`, `make up-tools`, `make up-all`.
+#
+###############################################################################
+
+name: zylos-local
+
+#-----------------------------------------------------------------------------
+# Networks — single bridge network so services can resolve each other by name.
+#-----------------------------------------------------------------------------
+networks:
+  zylos:
+    name: zylos-local
+    driver: bridge
+
+#-----------------------------------------------------------------------------
+# Volumes — named volumes so data persists across restarts.
+#-----------------------------------------------------------------------------
+volumes:
+  postgres-data:
+  mongo-data:
+  redis-data:
+  kafka-data:
+  opensearch-data:
+  keycloak-postgres-data:
+
+#-----------------------------------------------------------------------------
+# Services
+#-----------------------------------------------------------------------------
+services:
+
+  # =========================================================================
+  # PostgreSQL 17
+  # Hosts databases for: Order, Payment, Inventory, Identity, Audit,
+  # Checkout, Returns, Loyalty, etc.
+  # The init script creates a database per service at first boot.
+  # =========================================================================
+  postgres:
+    image: postgres:17-alpine
+    container_name: zylos-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-zylos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-zylos_dev_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      # Performance: log slow queries to make local debugging easier
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-zylos} -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [zylos]
+
+  # =========================================================================
+  # MongoDB 8
+  # Used by the Catalog service for product documents (variable schema).
+  # =========================================================================
+  mongo:
+    image: mongo:8.0
+    container_name: zylos-mongo
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-zylos}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-zylos_dev_pw}
+    ports:
+      - "${MONGO_PORT:-27017}:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "db.adminCommand('ping').ok"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks: [zylos]
+
+  # =========================================================================
+  # Redis 7.4
+  # Cache, idempotency store, rate limiter, ephemeral session data.
+  # =========================================================================
+  redis:
+    image: redis:7.4-alpine
+    container_name: zylos-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:-zylos_dev_pw}
+      - --appendonly
+      - "yes"
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-zylos_dev_pw}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [zylos]
+
+  # =========================================================================
+  # Apache Kafka 8 (KRaft mode, no ZooKeeper).
+  #
+  # IMPORTANT FOR LOCAL DEV:
+  #  - We run a single broker in KRaft "combined" mode (broker + controller).
+  #  - Static CLUSTER_ID is required; it must NOT change once the volume has
+  #    been initialized (or Kafka refuses to start).
+  #  - Two listeners:
+  #      PLAINTEXT       (29092) - for OTHER containers on the zylos network
+  #      PLAINTEXT_HOST  (9092)  - for services running on the host (your IDE)
+  # =========================================================================
+  kafka:
+    image: confluentinc/cp-kafka:8.0.0
+    container_name: zylos-kafka
+    restart: unless-stopped
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"
+    environment:
+      # KRaft topology
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+
+      # Listeners
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_LISTENERS: "PLAINTEXT://:29092,CONTROLLER://:29093,PLAINTEXT_HOST://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+
+      # Single-broker tuning (NEVER use these in production)
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+
+      # Auto-create topics in dev for ergonomics; we rely on explicit creation
+      # for production (managed via Kafka UI or Terraform).
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "kafka-broker-api-versions --bootstrap-server localhost:9092 > /dev/null 2>&1"
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+    networks: [zylos]
+
+  # =========================================================================
+  # Confluent Schema Registry 8
+  # Stores Avro schemas; producers/consumers reference them by ID.
+  # =========================================================================
+  schema-registry:
+    image: confluentinc/cp-schema-registry:8.0.0
+    container_name: zylos-schema-registry
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "${SCHEMA_REGISTRY_PORT:-8081}:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: "schema-registry"
+      SCHEMA_REGISTRY_LISTENERS: "http://0.0.0.0:8081"
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: "PLAINTEXT://kafka:29092"
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC: "_schemas"
+      # Default compatibility level for new subjects
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: "backward"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/subjects || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [zylos]
+
+  # =========================================================================
+  # OpenSearch 2.18 (single-node, security plugin DISABLED for local dev).
+  # Production uses HTTPS + auth; we keep dev simple.
+  # =========================================================================
+  opensearch:
+    image: opensearchproject/opensearch:2.18.0
+    container_name: zylos-opensearch
+    restart: unless-stopped
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      cluster.name: "zylos-opensearch-local"
+      node.name: "opensearch-node-1"
+      discovery.type: "single-node"
+      bootstrap.memory_lock: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      # Disable the security plugin entirely for local dev convenience.
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+    ports:
+      - "${OPENSEARCH_PORT:-9200}:9200"
+      - "9600:9600"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+    networks: [zylos]
+
+  # =========================================================================
+  # Keycloak 26 (using its own embedded Postgres so the import volume,
+  # realm config, and clean reset are independent from app Postgres).
+  # =========================================================================
+  keycloak-db:
+    image: postgres:17-alpine
+    container_name: zylos-keycloak-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:-keycloak_dev_pw}
+    volumes:
+      - keycloak-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keycloak"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [zylos]
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.6.1
+    container_name: zylos-keycloak
+    restart: unless-stopped
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    command:
+      - start-dev
+      - --import-realm
+    environment:
+      # Modern (26.x+) variable names — KEYCLOAK_ADMIN/_PASSWORD are deprecated
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_DB: postgres
+      KC_DB_URL: "jdbc:postgresql://keycloak-db:5432/keycloak"
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:-keycloak_dev_pw}
+      KC_HOSTNAME: localhost
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "true"
+    ports:
+      - "${KEYCLOAK_PORT:-8180}:8080"
+    volumes:
+      - ./init/keycloak:/opt/keycloak/data/import:ro
+    healthcheck:
+      # Keycloak 26 exposes /health/ready when KC_HEALTH_ENABLED=true
+      test:
+        - CMD-SHELL
+        - "exec 3<>/dev/tcp/localhost/9000 && echo -e 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    networks: [zylos]

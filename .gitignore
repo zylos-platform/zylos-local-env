@@ -6,6 +6,10 @@ data/
 .env
 .env.local
 
+# Editor
+.idea/
+.vscode/
+
 # OS
 .DS_Store
 Thumbs.db
